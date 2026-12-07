@@ -108,14 +108,10 @@ class iOSLifecycleEvents: PlatformPlugin, iOSLifecycle {
         // DO NOT USE THIS.
     }
     
+    // Customer.io: launch URLs stay out of Application Opened, as before 1.10. UIKit passes an NSURL, which this
+    // doesn't read, and the URL's query can carry things like sign-in tokens.
     private func urlFrom(_ launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> String {
-        if let url = launchOptions?[UIApplication.LaunchOptionsKey.url] as? String {
-            return url
-        }
-        if let url = launchOptions?[UIApplication.LaunchOptionsKey.url] as? NSURL, let rawUrl =  url.absoluteString  {
-            return rawUrl
-        }
-        return ""
+        return launchOptions?[UIApplication.LaunchOptionsKey.url] as? String ?? ""
     }
 }
 
