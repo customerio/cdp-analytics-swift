@@ -34,7 +34,7 @@ let package = Package(
                 .product(name: "JSONSafeEncoding", package: "jsonsafeencoding-swift")
             ],
             path: "Sources/Segment",   
-            resources: [.process("Segment/Resources")]),
+            resources: [.process("Resources")]),
         .testTarget(
             name: "CioAnalytics-Tests",
             dependencies: ["CioAnalytics"]),
