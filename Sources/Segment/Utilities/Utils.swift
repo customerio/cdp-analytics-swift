@@ -122,6 +122,8 @@ private func migrateFromOldLocations(writeKey: String, to newLocation: URL) {
     guard fm.fileExists(atPath: oldSegmentDir.path) else { return }
     
     do {
+        // iOS doesn't create Application Support for an app until something does, and the move needs it.
+        try fm.createDirectory(at: newSegmentDir.deletingLastPathComponent(), withIntermediateDirectories: true)
         try fm.moveItem(at: oldSegmentDir, to: newSegmentDir)
         Analytics.segmentLog(message: "Migrated analytics data from \(oldSegmentDir.path)", kind: .debug)
     } catch {

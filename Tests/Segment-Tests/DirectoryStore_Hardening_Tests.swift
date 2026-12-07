@@ -105,4 +105,19 @@ class DirectoryStore_Hardening_Tests: XCTestCase {
             "Expected resumed file at index 0, got: \(uploadedFile.lastPathComponent)"
         )
     }
+
+    /// An event can have a property named sentAt, so a file ending with that event isn't finalized.
+    func testCrashRecoveryResumesUnfinishedFileEndingWithSentAtProperty() throws {
+        let partialFileURL = storageURL.appendingPathComponent("0-segment-events")
+        let partialContent = "{ \"batch\": [\n{\"type\":\"track\",\"event\":\"PartialEvent\",\"properties\":{\"sentAt\":\"2026-01-01\"},\"messageId\":\"PART-1\"}"
+        try partialContent.write(to: partialFileURL, atomically: true, encoding: .utf8)
+
+        store.append(data: TrackEvent(event: "ResumedEvent", properties: nil))
+
+        let uploadedFile = try XCTUnwrap(store.fetch(count: nil, maxBytes: nil)?.dataFiles?.first)
+        XCTAssertTrue(
+            uploadedFile.lastPathComponent.hasPrefix("0-"),
+            "Expected resumed file at index 0, got: \(uploadedFile.lastPathComponent)"
+        )
+    }
 }

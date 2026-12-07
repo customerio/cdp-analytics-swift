@@ -7,6 +7,14 @@ final class Analytics_Tests: XCTestCase {
         Telemetry.shared.enable = false
     }
 
+    // Instances made before the Customer.io SDK is initialized all use the dead instance key.
+    func testDeadInstancesCanOverlap() {
+        let first = Analytics(configuration: Configuration(writeKey: Analytics.deadInstance))
+        let second = Analytics(configuration: Configuration(writeKey: Analytics.deadInstance))
+
+        XCTAssertFalse(first === second)
+    }
+
     func testBaseEventCreation() {
         let analytics = Analytics(configuration: Configuration(writeKey: uniqueWriteKey()))
         let myDestination = MyDestination()

@@ -83,7 +83,8 @@ public class Analytics {
     /// - Parameters:
     ///    - configuration: The configuration to use
     public init(configuration: Configuration) {
-        if Self.isActiveWriteKey(configuration.values.writeKey) {
+        // Every instance made before the Customer.io SDK is initialized uses the dead instance key, and those can overlap.
+        if configuration.values.writeKey != Self.deadInstance && Self.isActiveWriteKey(configuration.values.writeKey) {
             // If you're hitting this in testing, it could be a memory leak, or something async is still running
             // and holding a reference.  You can use XCTest.waitUntilFinished(...) to wait for things to complete.
             fatalError("Cannot initialize multiple instances of Analytics with the same write key")

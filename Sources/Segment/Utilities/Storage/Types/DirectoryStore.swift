@@ -177,7 +177,8 @@ extension DirectoryStore {
         while let line = reader.readLine() {
             if !line.isEmpty { lastLine = line }
         }
-        return lastLine?.contains("\"sentAt\"") == true
+        // Matches only the ending finishFile() writes. An event line can contain "sentAt" as a property name.
+        return lastLine?.hasPrefix("],\"sentAt\":") == true
     }
     
     func finishFile() {
