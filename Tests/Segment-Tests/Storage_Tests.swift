@@ -55,7 +55,7 @@ class StorageTests: XCTestCase {
         let jsonData = dummySettings.data(using: .utf8)!
         let jsonSettings = try! JSONSerialization.jsonObject(with: jsonData)
         
-        let analytics = Analytics(configuration: Configuration(writeKey: "test"))
+        let analytics = Analytics(configuration: Configuration(writeKey: uniqueWriteKey()))
         analytics.storage.hardReset(doYouKnowHowToUseThis: true)
         analytics.waitUntilStarted()
         // this will crash if it fails.
@@ -70,7 +70,7 @@ class StorageTests: XCTestCase {
     }
 
     func testBasicWriting() throws {
-        let analytics = Analytics(configuration: Configuration(writeKey: "test"))
+        let analytics = Analytics(configuration: Configuration(writeKey: uniqueWriteKey()))
         analytics.waitUntilStarted()
         analytics.identify(userId: "brandon", traits: MyTraits(email: "blah@blah.com"))
         
@@ -89,7 +89,7 @@ class StorageTests: XCTestCase {
     }
     
     func testEventWriting() throws {
-        let analytics = Analytics(configuration: Configuration(writeKey: "test"))
+        let analytics = Analytics(configuration: Configuration(writeKey: uniqueWriteKey()))
         analytics.storage.hardReset(doYouKnowHowToUseThis: true)
         
         analytics.waitUntilStarted()
@@ -137,7 +137,10 @@ class StorageTests: XCTestCase {
     }
     
     func testFilePrepAndFinish() {
-        let analytics = Analytics(configuration: Configuration(writeKey: "test"))
+        let config = Configuration(writeKey: uniqueWriteKey())
+            .storageMode(.diskAtURL(URL(fileURLWithPath: NSTemporaryDirectory())))
+        let analytics = Analytics(configuration: config)
+        
         analytics.storage.hardReset(doYouKnowHowToUseThis: true)
         
         analytics.waitUntilStarted()
@@ -170,9 +173,11 @@ class StorageTests: XCTestCase {
     }
     
     func testMemoryStorageRolloff() {
-        let analytics = Analytics(configuration: Configuration(writeKey: "test")
+        let analytics = Analytics(configuration: Configuration(writeKey: uniqueWriteKey())
             .storageMode(.memory(10))
             .trackApplicationLifecycleEvents(false)
+            // a slow real request keeps analytics alive past waitUntilFinished's timeout.
+            .httpSession(RestrictedHTTPSession())
         )
         
         analytics.waitUntilStarted()
@@ -301,5 +306,55 @@ class StorageTests: XCTestCase {
         // we flushed them all, not just the first batch
         let remaining = analytics.storage.read(.events)
         XCTAssertNil(remaining)
+    }
+    
+    func testMigrationFromOldLocation() {
+        let writeKey = "test-migration"
+        let fm = FileManager.default
+        
+        // Clean slate — remove segment dir from both possible locations
+        let appSupportURL = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let newSegmentDir = appSupportURL.appendingPathComponent("segment")
+        try? fm.removeItem(at: newSegmentDir)
+        
+        let cachesURL = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let cachesSegmentDir = cachesURL.appendingPathComponent("segment")
+        try? fm.removeItem(at: cachesSegmentDir)
+        
+        // Create fake old data in the platform-specific old location
+        #if (os(iOS) || os(watchOS)) && !targetEnvironment(macCatalyst)
+        let oldSearchPath = FileManager.SearchPathDirectory.documentDirectory
+        #else
+        let oldSearchPath = FileManager.SearchPathDirectory.cachesDirectory
+        #endif
+        
+        let oldBaseURL = fm.urls(for: oldSearchPath, in: .userDomainMask)[0]
+        let oldSegmentDir = oldBaseURL.appendingPathComponent("segment/\(writeKey)")
+        try! fm.createDirectory(at: oldSegmentDir, withIntermediateDirectories: true, attributes: nil)
+        
+        // Write some fake event files
+        let testFile1 = oldSegmentDir.appendingPathComponent("0-segment-events.temp")
+        let testFile2 = oldSegmentDir.appendingPathComponent("1-segment-events.temp")
+        try! "fake event data 1".write(to: testFile1, atomically: true, encoding: .utf8)
+        try! "fake event data 2".write(to: testFile2, atomically: true, encoding: .utf8)
+        
+        // Trigger migration
+        let resultURL = eventStorageDirectory(writeKey: writeKey)
+        
+        // Verify data is accessible at the result location
+        XCTAssertTrue(fm.fileExists(atPath: resultURL.path))
+        XCTAssertTrue(fm.fileExists(atPath: resultURL.appendingPathComponent("0-segment-events.temp").path))
+        XCTAssertTrue(fm.fileExists(atPath: resultURL.appendingPathComponent("1-segment-events.temp").path))
+        
+        // On tvOS, old and new locations are both .cachesDirectory, so
+        // migration is correctly a no-op — data is already in place.
+        // On other platforms, verify old directory was moved.
+        #if !os(tvOS)
+        XCTAssertFalse(fm.fileExists(atPath: oldSegmentDir.path))
+        #endif
+        
+        // Clean up
+        try? fm.removeItem(at: newSegmentDir)
+        try? fm.removeItem(at: cachesSegmentDir)
     }
 }

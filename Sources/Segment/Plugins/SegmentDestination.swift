@@ -47,6 +47,13 @@ open class SegmentDestination: DestinationPlugin, Subscriber, FlushCompletion {
         // set/used via an extension in iOSLifecycleMonitor.swift
         typealias CleanupClosure = () -> Void
         var cleanup: CleanupClosure? = nil
+        // shared with the upload's completion, which marks it once it has finished with the batch.
+        let completion: Completion
+
+        final class Completion {
+            @Atomic var finished = false
+            func finish() { _finished.set(true) }
+        }
     }
 
     internal var httpClient: HTTPClient?
@@ -68,31 +75,34 @@ open class SegmentDestination: DestinationPlugin, Subscriber, FlushCompletion {
     public func update(settings: Settings, type: UpdateType) {
         guard let analytics = analytics else { return }
         let segmentInfo = settings.integrationSettings(forKey: self.key)
-        // if customer cycles out a writekey at app.segment.com, this is necessary.
-        /*
-         This actually works differently than anticipated.  It was thought that when a writeKey was
-         revoked, it's old writekey would redirect to the new, but it doesn't work this way.  As a result
-         it doesn't appear writekey can be changed remotely.  Leaving this here in case that changes in the
-         near future (written on 10/29/2022).
-         */
-        /*
-        if let key = segmentInfo?[Self.Constants.apiKey.rawValue] as? String, key.isEmpty == false {
-            if key != analytics.configuration.values.writeKey {
-                /*
-                 - would need to flush.
-                 - would need to change the writeKey across the system.
-                 - would need to re-init storage.
-                 - probably other things too ...
-                 */
-            }
-        }
-         */
+        var needsHTTPClientRebuild = false
+
         // if customer specifies a different apiHost (ie: eu1.segmentapis.com) at app.segment.com ...
         if let host = segmentInfo?[Self.Constants.apiHost.rawValue] as? String, host.isEmpty == false {
             if host != analytics.configuration.values.apiHost {
                 analytics.configuration.values.apiHost = host
-                httpClient = HTTPClient(analytics: analytics)
+                needsHTTPClientRebuild = true
             }
+        }
+
+        // Read httpConfig from CDN settings at integrations["Segment.io"].httpConfig
+        if let httpConfigDict = segmentInfo?["httpConfig"] as? [String: Any],
+           let data = try? JSONSerialization.data(withJSONObject: httpConfigDict),
+           var cdnConfig = try? JSONDecoder.default.decode(HttpConfig.self, from: data) {
+            // CDN-sourced config defaults enabled to true (presence of httpConfig implies active).
+            // Only honor explicit `enabled: false` from CDN.
+            let rlDict = httpConfigDict["rateLimitConfig"] as? [String: Any]
+            cdnConfig.rateLimitConfig.enabled = (rlDict?["enabled"] as? Bool) ?? true
+
+            let boDict = httpConfigDict["backoffConfig"] as? [String: Any]
+            cdnConfig.backoffConfig.enabled = (boDict?["enabled"] as? Bool) ?? true
+
+            analytics.configuration.values.httpConfig = cdnConfig
+            needsHTTPClientRebuild = true
+        }
+
+        if needsHTTPClientRebuild {
+            httpClient = HTTPClient(analytics: analytics)
         }
     }
 
@@ -110,7 +120,7 @@ open class SegmentDestination: DestinationPlugin, Subscriber, FlushCompletion {
     internal func enterForeground() { }
 
     internal func enterBackground() {
-        flush()
+        analytics?.flush()
     }
 
     // MARK: - Event Parsing Methods
@@ -123,10 +133,6 @@ open class SegmentDestination: DestinationPlugin, Subscriber, FlushCompletion {
         }
     }
 
-    public func flush() {
-        // unused .. see flush(group:completion:)
-    }
-    
     public func flush(group: DispatchGroup) {
         group.enter()
         defer { group.leave() }
@@ -154,6 +160,10 @@ open class SegmentDestination: DestinationPlugin, Subscriber, FlushCompletion {
             }
         } else {
             analytics.log(message: "Skipping processing; Uploads in progress.")
+            let awaiting = uploadsAwaitingCompletion
+            if awaiting > 0 {
+                Analytics.segmentLog(message: "\(awaiting) finished upload(s) still waiting on their completion handler; a custom HTTPSession must call every completion handler it's given.", kind: .warning)
+            }
         }
     }
 }
@@ -175,41 +185,49 @@ extension SegmentDestination {
                 autoreleasepool {
                     // enter for this url we're going to kick off
                     group.enter()
+                    // the completion and the no-task path below may both try to leave; only one may.
+                    let leaveGroup = RunOnce { group.leave() }
+                    // created before the upload starts, since its completion can run before we add it.
+                    let completion = UploadTaskInfo.Completion()
                     analytics.log(message: "Processing Batch:\n\(url.lastPathComponent)")
-                    
+
                     // set up the task
                     let uploadTask = httpClient.startBatchUpload(writeKey: analytics.configuration.values.writeKey, batch: url) { [weak self] result in
                         defer {
-                            group.leave()
+                            // the batch is settled; drop this upload (and run its cleanup)
+                            // now rather than waiting on the next flush.
+                            completion.finish()
+                            self?.cleanupUploads()
+                            leaveGroup.run()
                         }
                         guard let self else { return }
                         switch result {
                         case .success(_):
                             storage.remove(data: [url])
                             cleanupUploads()
-                            
-                            // we don't want to retry events in a given batch when a 400
-                            // response for malformed JSON is returned
-                        case .failure(CioAnalytics.HTTPClientErrors.statusCode(code: 400)):
+
+                        // Batch was dropped by the retry state machine (e.g. max retries exceeded,
+                        // or a status code that won't be retried)
+                        case .failure(CioAnalytics.HTTPClientErrors.badRequest):
                             storage.remove(data: [url])
+                            cleanupUploads()
+
+                        // Failed but will be retried; keep the batch
+                        case .failure(CioAnalytics.HTTPClientErrors.statusCode(_)):
                             cleanupUploads()
                         default:
                             break
                         }
                         
                         analytics.log(message: "Processed: \(url.lastPathComponent)")
-                        // the upload we have here has just finished.
-                        // make sure it gets removed and it's cleanup() called rather
-                        // than waiting on the next flush to come around.
-                        cleanupUploads()
                     }
                     
                     // we have a legit upload in progress now, so add it to our list.
                     if let upload = uploadTask {
-                        add(uploadTask: UploadTaskInfo(url: url, data: nil, task: upload))
+                        add(uploadTask: UploadTaskInfo(url: url, data: nil, task: upload, completion: completion))
                     } else {
-                        // we couldn't get a task, so we need to leave the group or things will hang.
-                        group.leave()
+                        // we couldn't get a task, so make sure we've left the group or things will hang.
+                        leaveGroup.run()
                     }
                 }
             }
@@ -222,69 +240,111 @@ extension SegmentDestination {
         guard let storage = self.storage else { return }
         guard let analytics = self.analytics else { return }
         guard let httpClient = self.httpClient else { return }
-        
+
         let totalCount = storage.dataStore.count
-        var currentCount = 0
-        
         guard totalCount > 0 else { return }
-        
-        while currentCount < totalCount {
+
+        // Process events in flushAt-sized batches so each batch is independent,
+        // matching file mode behavior where each file gets its own upload.
+        // This prevents failed retry events from being merged with new events.
+        let batchSize = max(analytics.configuration.values.flushAt, 1)
+        var offset = 0
+
+        while offset < totalCount {
             // can't imagine why we wouldn't get data at this point, but if we don't, then split.
-            guard let eventData = storage.dataStore.fetch() else { return }
-            guard let data = eventData.data else { return }
-            guard let removable = eventData.removable else { return }
-            guard let dataCount = eventData.removable?.count else { return }
-            
-            currentCount += dataCount
-            
+            guard let eventData = storage.dataStore.fetch(count: batchSize, offset: offset) else { break }
+            guard let data = eventData.data else { break }
+            guard let removable = eventData.removable else { break }
+            guard let dataCount = eventData.removable?.count else { break }
+
+            // Generate a stable batch identifier from the data content
+            let batchId = "mem-\(data.hashValue)"
+
+            // Check retry state machine before uploading
+            let decision = httpClient.checkBatchUpload(batchId: batchId)
+            switch decision {
+            case .skipAllBatches:
+                // Rate limited globally — stop processing all batches
+                return
+            case .skipThisBatch:
+                // Backoff in effect for this batch — skip it, try the next
+                offset += dataCount
+                continue
+            case .dropBatch:
+                // Max retries or duration exceeded — drop the data
+                analytics.log(message: "Dropping batch \(batchId): retry limit exceeded")
+                analytics.reportInternalError(AnalyticsError.batchUploadFail(AnalyticsError.networkServerRejected(nil, 0)))
+                storage.remove(data: removable)
+                // Don't advance offset — removal shifted the array
+                continue
+            case .proceed:
+                break
+            }
+
             // enter for this data we're going to kick off
             group.enter()
             analytics.log(message: "Processing In-Memory Batch (size: \(data.count))")
-            
+
             // we're already on a separate thread.
-            // lets let this task complete so we can get all the values out.
+            // let this task complete so we can get all the values out.
             let semaphore = DispatchSemaphore(value: 0)
-            
+            var didRemove = false
+            // the completion and the no-task path below may both try to finish; only one may.
+            let finish = RunOnce {
+                group.leave()
+                semaphore.signal()
+            }
+            // created before the upload starts, since its completion can run before we add it.
+            let completion = UploadTaskInfo.Completion()
+
             // set up the task
-            let uploadTask = httpClient.startBatchUpload(writeKey: analytics.configuration.values.writeKey, data: data) { [weak self] result in
+            let uploadTask = httpClient.startBatchUpload(writeKey: analytics.configuration.values.writeKey, data: data, batchId: batchId) { [weak self] result in
                 defer {
+                    // the batch is settled; drop this upload (and run its cleanup) now.
+                    completion.finish()
+                    self?.cleanupUploads()
                     // leave for the url we kicked off.
-                    group.leave()
-                    semaphore.signal()
+                    finish.run()
                 }
-                
+
                 guard let self else { return }
                 switch result {
                 case .success(_):
                     storage.remove(data: removable)
+                    didRemove = true
                     cleanupUploads()
-                    
-                    // we don't want to retry events in a given batch when a 400
-                    // response for malformed JSON is returned
-                case .failure(CioAnalytics.HTTPClientErrors.statusCode(code: 400)):
+
+                // A status code that won't be retried drops the batch
+                case .failure(CioAnalytics.HTTPClientErrors.badRequest):
                     storage.remove(data: removable)
+                    didRemove = true
+                    cleanupUploads()
+
+                // Failed but will be retried; keep the batch
+                case .failure(CioAnalytics.HTTPClientErrors.statusCode(_)):
                     cleanupUploads()
                 default:
                     break
                 }
-                
+
                 analytics.log(message: "Processed In-Memory Batch (size: \(data.count))")
-                // the upload we have here has just finished.
-                // make sure it gets removed and it's cleanup() called rather
-                // than waiting on the next flush to come around.
-                cleanupUploads()
             }
-            
+
             // we have a legit upload in progress now, so add it to our list.
             if let upload = uploadTask {
-                add(uploadTask: UploadTaskInfo(url: nil, data: data, task: upload))
+                add(uploadTask: UploadTaskInfo(url: nil, data: data, task: upload, completion: completion))
             } else {
-                // we couldn't get a task, so we need to leave the group or things will hang.
-                group.leave()
-                semaphore.signal()
+                // we couldn't get a task, so make sure we've left the group or things will hang.
+                finish.run()
             }
-            
+
             _ = semaphore.wait(timeout: .distantFuture)
+
+            // If items were removed, the array shifted — offset stays.
+            // If items stayed (retryable failure), advance offset past them.
+            if !didRemove {
+                offset += dataCount
+            }
         }
     }
 }
@@ -293,23 +353,29 @@ extension SegmentDestination {
 
 extension SegmentDestination {
     internal func cleanupUploads() {
-        // lets go through and get rid of any tasks that aren't running.
-        // either they were suspended because a background task took too
-        // long, or the os orphaned it due to device constraints (like a watch).
+        // let's go through and get rid of uploads that are done: their completion has finished
+        // with the batch, or the task was suspended (a background task took too long, or the
+        // os orphaned it due to device constraints, like a watch) and won't complete.
+        // a task is already .completed while its completion is still running, and the batch
+        // isn't free until that completion has removed or kept it.
+        var pendingCleanups: [UploadTaskInfo.CleanupClosure] = []
+        var before = 0
+        var after = 0
         uploadsQueue.sync {
-            let before = uploads.count
-            var newPending = uploads
-            newPending.removeAll { uploadInfo in
-                let shouldRemove = uploadInfo.task.state != .running
+            before = uploads.count
+            uploads.removeAll { uploadInfo in
+                let shouldRemove = uploadInfo.completion.finished || uploadInfo.task.state == .suspended
                 if shouldRemove, let cleanup = uploadInfo.cleanup {
-                    cleanup()
+                    pendingCleanups.append(cleanup)
                 }
                 return shouldRemove
             }
-            uploads = newPending
-            let after = uploads.count
-            analytics?.log(message: "Cleaned up \(before - after) non-running uploads.")
+            after = uploads.count
         }
+        // Invoke cleanup outside the queue to prevent re-entrant sync deadlocks
+        // if a cleanup closure calls back into any uploadsQueue accessor.
+        pendingCleanups.forEach { $0() }
+        analytics?.log(message: "Cleaned up \(before - after) non-running uploads.")
     }
 
     internal var pendingUploads: Int {
@@ -318,6 +384,15 @@ extension SegmentDestination {
             uploadsCount = uploads.count
         }
         return uploadsCount
+    }
+
+    // a session that never calls an upload's completion leaves it here, blocking every later flush.
+    internal var uploadsAwaitingCompletion: Int {
+        var count = 0
+        uploadsQueue.sync {
+            count = uploads.filter { $0.task.state == .completed && !$0.completion.finished }.count
+        }
+        return count
     }
 
     internal func add(uploadTask: UploadTaskInfo) {

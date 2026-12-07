@@ -5,7 +5,7 @@
 //  Created by Brandon Sneed on 11/4/21.
 //
 
-#if !os(Linux) && !os(tvOS) && !os(watchOS) && !os(Windows)
+#if !os(Linux) && !os(tvOS) && !os(watchOS) && !os(visionOS) && !os(Windows)
 
 import XCTest
 @testable import Segment
@@ -26,19 +26,22 @@ class StressTests: XCTestCase {
     func testDirectoryStorageStress2() throws {
         // register our network blocker
         guard URLProtocol.registerClass(BlockNetworkCalls.self) else { XCTFail(); return }
-                
-        let analytics = Analytics(configuration: Configuration(writeKey: "stressTest2")
+
+        let analytics = Analytics(configuration: Configuration(writeKey: uniqueWriteKey())
             .errorHandler({ error in
                 XCTFail("Storage Error: \(error)")
             })
-            .httpSession(RestrictedHTTPSession())
+            .httpSession(InstantHTTPSession())
         )
-                                  
         analytics.purgeStorage()
         analytics.storage.hardReset(doYouKnowHowToUseThis: true)
         
         DirectoryStore.fileValidator = { url in
             do {
+                if FileManager.default.fileExists(atPath: url.path) == false {
+                    XCTFail("File doesn't exist when it should! \(url)")
+                    return
+                }
                 let eventBundle = try JSONSerialization.jsonObject(with: Data(contentsOf: url))
                 XCTAssertNotNil(eventBundle, "The event bundle parsed out to null.  \(url)")
             } catch {
@@ -92,8 +95,12 @@ class StressTests: XCTestCase {
         }
         
         // wait for everything to settle down flush-wise...
+        for queue in queues {
+            queue.sync(flags: .barrier) { }
+        }
+        
         while (analytics.hasUnsentEvents) {
-            RunLoop.main.run(until: Date(timeIntervalSinceNow: .seconds(5)))
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: .seconds(15)))
         }
         
         analytics.purgeStorage()
@@ -102,17 +109,22 @@ class StressTests: XCTestCase {
     func testDirectoryStorageStress() throws {
         // register our network blocker
         guard URLProtocol.registerClass(BlockNetworkCalls.self) else { XCTFail(); return }
-                
-        let analytics = Analytics(configuration: Configuration(writeKey: "stressTest2")
+
+        let analytics = Analytics(configuration: Configuration(writeKey: uniqueWriteKey())
             .errorHandler({ error in
                 XCTFail("Storage Error: \(error)")
             })
-            .httpSession(RestrictedHTTPSession())
+            .httpSession(InstantHTTPSession())
         )
+        analytics.purgeStorage()
         analytics.storage.hardReset(doYouKnowHowToUseThis: true)
         
         DirectoryStore.fileValidator = { url in
             do {
+                if FileManager.default.fileExists(atPath: url.path) == false {
+                    XCTFail("File doesn't exist when it should! \(url)")
+                    return
+                }
                 let eventBundle = try JSONSerialization.jsonObject(with: Data(contentsOf: url))
                 XCTAssertNotNil(eventBundle, "The event bundle parsed out to null.  \(url)")
             } catch {
@@ -211,6 +223,17 @@ class StressTests: XCTestCase {
         while (ready) {
             RunLoop.main.run(until: Date.distantPast)
         }
+        
+        @Atomic var reallyDone = false
+        analytics.flush {
+            _reallyDone.set(true)
+        }
+        
+        while (!reallyDone) {
+            RunLoop.main.run(until: Date.distantPast)
+        }
+        
+        analytics.purgeStorage()
     }
     
     func testMemoryStorageStress() throws {
@@ -222,7 +245,8 @@ class StressTests: XCTestCase {
             .storageMode(.memory(30_000))
             .errorHandler({ error in
             XCTFail("Storage Error: \(error)")
-        }))
+        })
+            .httpSession(InstantHTTPSession()))
         analytics.storage.hardReset(doYouKnowHowToUseThis: true)
 
         waitUntilStarted(analytics: analytics)
