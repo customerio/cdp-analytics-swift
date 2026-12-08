@@ -73,7 +73,7 @@ public enum JSON: Equatable {
     }
     
     // For Value types
-    public init<T: Codable>(with value: T) throws {
+    public init<T: Encodable>(with value: T) throws {
         let encoder = JSONSafeEncoder.default
         let json = try encoder.encode(value)
         let output = try JSONSerialization.jsonObject(with: json, options: .fragmentsAllowed)
@@ -222,7 +222,7 @@ extension JSON {
         return result as Any
     }
     
-    public func codableValue<T: Codable>() -> T? {
+    public func codableValue<T: Decodable>() -> T? {
         var result: T? = nil
         if let dict = dictionaryValue, let jsonData = try? JSONSerialization.data(withJSONObject: dict) {
             do {
@@ -438,7 +438,7 @@ extension JSON {
     }
 
     /// Directly access or set a value within the JSON object using a key path.
-    public subscript<T: Codable>(keyPath keyPath: KeyPath) -> T? {
+    public subscript<T: Codable>(keyPath keyPath: JSONKeyPath) -> T? {
         get {
             var result: T? = nil
             switch self {
@@ -494,14 +494,14 @@ extension JSON {
     ///   - forKeyPath: The keypath within the object to retrieve.  eg: `context.device.ip`
     ///
     /// - Returns: The value as typed, or nil.
-    public func value<T: Codable>(forKeyPath keyPath: KeyPath) -> T? {
+    public func value<T: Codable>(forKeyPath keyPath: JSONKeyPath) -> T? {
         return self[keyPath: keyPath]
     }
     
     /// Directly access a value within the JSON object using a key path.
     /// - Parameters:
     ///   - forKeyPath: The keypath within the object to set.  eg: `context.device.ip`
-    public mutating func setValue<T: Codable>(_ value: T?, forKeyPath keyPath: KeyPath) {
+    public mutating func setValue<T: Codable>(_ value: T?, forKeyPath keyPath: JSONKeyPath) {
         self[keyPath: keyPath] = value
     }
 

@@ -4,6 +4,8 @@
 
 This document outlines the steps required to create a release for the project. Since this is a fork, you can either pull upstream changes or make changes of your own.
 
+The fork ships only through Swift Package Manager. Customer.io's iOS SDK depends on it in its `Package.swift`, and the wrapper SDKs get it through the iOS SDK. Versions of `AnalyticsSwiftCIO` already on CocoaPods trunk stay there, and new releases aren't published to CocoaPods.
+
 ## Steps
 
 1. **Pull Upstream Changes or Make Own Changes**
@@ -14,34 +16,12 @@ This document outlines the steps required to create a release for the project. S
 
    To ensure the changes are working correctly, test them in the [sample apps](https://github.com/customerio/customerio-ios/tree/main/Apps).
 
-   ### Swift Package Manager
-
    Update the `Package.swift` file of the SDK to fetch the changes you want to test
    ```swift
            .package(name: "CioAnalytics", url: "https://github.com/customerio/cdp-analytics-swift.git", .branch("test"))
    ```
 
-   We validate it on `APNUIKit` which uses SPM to fetch the SDK.
-
-   ### CocoaPods
-
-   Testing with CocoaPods is a bit tricker. You can either test it in the sample app or create a new sample app to test the changes.
-
-   In the `Apps/CocoaPods-FCM/Podfile`
-
-   You would notice,
-   ```ruby
-   pod 'CustomerIODataPipelines', :path => sdk_local_path
-   ```
-
-   `CustomerIODataPipelines` internally uses, `AnalyticsSwiftCIO` (which we need to test)
-
-   So, we can do this by updating the `Podfile` of the sample app to include the git URL and branch name of your fork:
-   ```ruby
-   pod 'AnalyticsSwiftCIO', :git => "https://github.com/customerio/cdp-analytics-swift.git", :branch => 'test'
-   ```
-
-    and in the `CustomerIODataPipelines.podspec`, we need to remove the tag added to the `AnalyticsSwiftCIO` dependency.
+   We validate it on `APN-UIKit` and `CocoaPods-FCM`, which both get the SDK through Swift Package Manager.
 
 3. Merge the changes
 
@@ -53,13 +33,13 @@ This document outlines the steps required to create a release for the project. S
 
     ### Steps to create a release
     - Go to `Actions` tab in the repository
-    - Click on `Create Release` button
-    - Select `Run Workflow`, add the tag name in the `Tag to create and deploy`
+    - Click on `Release workflow`
+    - Select `Run Workflow`, add the tag name in the `Tag to create`
     - Format of tag we currently follow is `1.5.13+cio.1`
     - Click on `Run Workflow`
 
     What this action does is
     - It creates a tag with the name you provided
     - It creates a release with the tag
-    - Updates podspec with the new version number
-    - Publish it to the CocoaPods
+
+    Then point the iOS SDK's `Package.swift` at the new tag.

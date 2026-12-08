@@ -12,11 +12,9 @@ import Sovran
 
 public class Analytics {
     internal var configuration: Configuration {
-        get {
-            // we're absolutely certain we will have a config
-            let system: System = store.currentState()!
-            return system.configuration
-        }
+        // we're absolutely certain we will have a config
+        let system: System = store.currentState()!
+        return system.configuration
     }
     internal var store: Store
     internal var storage: Storage
@@ -31,12 +29,37 @@ public class Analytics {
 
     @Atomic static internal var activeWriteKeys = [String]()
 
+    @Atomic internal var lastSettingsCheck: Date = .distantPast
+    @Atomic internal var isCheckingSettings: Bool = false
+
+    internal func recordSettingsCheckTimestamp(_ date: Date = Date()) {
+        _lastSettingsCheck.set(date)
+    }
+
+    internal func tryBeginCheckingSettings() -> Bool {
+        var didBegin = false
+        _isCheckingSettings.mutate { flag in
+            if !flag {
+                flag = true
+                didBegin = true
+            }
+        }
+        return didBegin
+    }
+
+    internal func endCheckingSettings() {
+        _isCheckingSettings.set(false)
+    }
+
+    // Used for WaitingPlugin's, see waiting.swift
+    internal var processingTimer: DispatchWorkItem? = nil
+
     /**
      This method isn't a traditional singleton implementation.  It's provided here
      to ease migration from analytics-ios to analytics-swift.  Rather than return a
      singleton, it returns the first instance of Analytics created, OR an instance
      who's writekey is "DEADINSTANCE".
-
+    
      In the case of a dead instance, an assert will be thrown when in DEBUG builds to
      assist developers in knowning that `shared()` is being called too soon.
      */
@@ -48,9 +71,9 @@ public class Analytics {
         }
 
         #if DEBUG
-        if isUnitTesting == false {
-            assert(true == false, "An instance of Analytice does not exist!")
-        }
+            if isUnitTesting == false {
+                assert(true == false, "An instance of Analytice does not exist!")
+            }
         #endif
 
         return Analytics(configuration: Configuration(writeKey: deadInstance))
@@ -60,14 +83,15 @@ public class Analytics {
     /// - Parameters:
     ///    - configuration: The configuration to use
     public init(configuration: Configuration) {
-        /*if Self.isActiveWriteKey(configuration.values.writeKey) {
+        // Every instance made before the Customer.io SDK is initialized uses the dead instance key, and those can overlap.
+        if configuration.values.writeKey != Self.deadInstance && Self.isActiveWriteKey(configuration.values.writeKey) {
             // If you're hitting this in testing, it could be a memory leak, or something async is still running
             // and holding a reference.  You can use XCTest.waitUntilFinished(...) to wait for things to complete.
             fatalError("Cannot initialize multiple instances of Analytics with the same write key")
         } else {
             Self.addActiveWriteKey(configuration.values.writeKey)
-        }*/
-        
+        }
+
         store = Store()
         storage = Storage(
             store: self.store,
@@ -79,8 +103,10 @@ public class Analytics {
 
         // provide our default state
         store.provide(state: System.defaultState(configuration: configuration, from: storage))
-        store.provide(state: UserInfo.defaultState(from: storage, anonIdGenerator: configuration.values.anonymousIdGenerator))
-        
+        store.provide(
+            state: UserInfo.defaultState(
+                from: storage, anonIdGenerator: configuration.values.anonymousIdGenerator))
+
         storage.analytics = self
 
         checkSharedInstance()
@@ -88,16 +114,17 @@ public class Analytics {
         // Get everything running
         platformStartup()
 
-        Telemetry.shared.increment(metric: Telemetry.INVOKE_METRIC) {it in 
+        Telemetry.shared.increment(metric: Telemetry.INVOKE_METRIC) { it in
             it["message"] = "configured"
             it["apihost"] = configuration.values.apiHost
             it["cdnhost"] = configuration.values.cdnHost
             it["flush"] =
                 "at:\(configuration.values.flushAt) int:\(configuration.values.flushInterval) pol:\(configuration.values.flushPolicies.count)"
-            it["config"] = "seg:\(configuration.values.autoAddSegmentDestination) ua:\(configuration.values.userAgent ?? "N/A")"
+            it["config"] =
+                "seg:\(configuration.values.autoAddSegmentDestination) ua:\(configuration.values.userAgent ?? "N/A")"
         }
     }
-    
+
     deinit {
         Self.removeActiveWriteKey(configuration.values.writeKey)
     }
@@ -111,15 +138,15 @@ public class Analytics {
         /*let flushPolicies = configuration.values.flushPolicies
         for policy in flushPolicies {
             policy.updateState(event: event)
-
+        
             if (policy.shouldFlush() == true) {
                 flush()
                 policy.reset()
             }
         }*/
-        
+
         let flushPolicies = configuration.values.flushPolicies
-        
+
         var shouldFlush = false
         // if any policy says to flush, make note of that
         for policy in flushPolicies {
@@ -178,12 +205,12 @@ extension Analytics {
             store.dispatch(action: System.ToggleEnabledAction(enabled: value))
         }
     }
-    
+
     /// Returns the writekey in use for this instance.
     public var writeKey: String {
         return configuration.values.writeKey
     }
-    
+
     /// Returns the anonymousId currently in use.
     public var anonymousId: String {
         if let userInfo: UserInfo = store.currentState() {
@@ -233,13 +260,11 @@ extension Analytics {
 
     /// Returns a list of currently active flush policies.
     public var flushPolicies: [FlushPolicy] {
-        get {
-            configuration.values.flushPolicies
-        }
+        configuration.values.flushPolicies
     }
 
     /// Returns the traits that were specified in the last identify call.
-    public func traits<T: Codable>() -> T? {
+    public func traits<T: Decodable>() -> T? {
         if let userInfo: UserInfo = store.currentState() {
             return userInfo.traits.codableValue()
         }
@@ -259,8 +284,11 @@ extension Analytics {
     /// called when flush has completed.
     public func flush(completion: (() -> Void)? = nil) {
         // only flush if we're enabled.
-        guard enabled == true else { completion?(); return }
-        
+        guard enabled == true else {
+            completion?()
+            return
+        }
+
         let completionGroup = CompletionGroup(queue: configuration.values.flushQueue)
         apply { plugin in
             completionGroup.add { group in
@@ -273,7 +301,7 @@ extension Analytics {
                 }
             }
         }
-        
+
         completionGroup.run(mode: operatingMode) {
             completion?()
         }
@@ -288,6 +316,65 @@ extension Analytics {
                 p.reset()
             }
         }
+    }
+
+    /// Subscribes to UserInfo state changes.
+    ///
+    /// The handler is called immediately with the current UserInfo, then again whenever
+    /// the user's identity, traits, or referrer changes. The subscription remains active
+    /// for the lifetime of the Analytics instance unless explicitly unsubscribed.
+    ///
+    /// - Parameter handler: A closure called on the main queue with updated UserInfo.
+    ///
+    /// - Returns: A subscription ID that can be passed to `unsubscribe(_:)` to stop
+    ///   receiving updates. If you don't need to unsubscribe, you can ignore the return value.
+    ///
+    /// - Note: Multiple calls create multiple independent subscriptions.
+    ///
+    /// ## Example
+    /// ```swift
+    /// // Subscribe for the lifetime of Analytics
+    /// analytics.subscribeToUserInfo { userInfo in
+    ///     print("User: \(userInfo.userId ?? userInfo.anonymousId)")
+    ///     if let referrer = userInfo.referrer {
+    ///         print("Referred from: \(referrer)")
+    ///     }
+    /// }
+    ///
+    /// // Subscribe with manual cleanup
+    /// let subscriptionId = analytics.subscribeToUserInfo { userInfo in
+    ///     // ... handle update
+    /// }
+    /// // Later, when you're done...
+    /// analytics.unsubscribe(subscriptionId)
+    /// ```
+    @discardableResult
+    public func subscribeToUserInfo(handler: @escaping (UserInfo) -> Void) -> Int {
+        return store.subscribe(self, initialState: true, queue: .main) { (state: UserInfo) in
+            handler(state)
+        }
+    }
+
+    /// Unsubscribes from state updates.
+    ///
+    /// Stops receiving updates for the subscription associated with the given ID.
+    /// After calling this, the handler will no longer be invoked for state changes.
+    ///
+    /// - Parameter id: The subscription ID returned from a previous subscribe call.
+    ///
+    /// - Note: Unsubscribing an already-unsubscribed or invalid ID is a no-op.
+    ///
+    /// ## Example
+    /// ```swift
+    /// let id = analytics.subscribeToUserInfo { userInfo in
+    ///     print("User changed: \(userInfo.userId ?? "anonymous")")
+    /// }
+    ///
+    /// // Later, stop listening
+    /// analytics.unsubscribe(id)
+    /// ```
+    public func unsubscribe(_ id: Int) {
+        store.unsubscribe(identifier: id)
     }
 
     /// Retrieve the version of this library in use.
@@ -375,7 +462,7 @@ extension Analytics {
      Call openURL as needed or when instructed to by either UIApplicationDelegate or UISceneDelegate.
      This is necessary to track URL referrers across events.  This method will also iterate
      any plugins that are watching for openURL events.
-
+    
      Example:
      ```
      func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey : Any] = [:]) -> Bool {
@@ -385,7 +472,7 @@ extension Analytics {
      }
      ```
      */
-    public func openURL<T: Codable>(_ url: URL, options: T? = nil) {
+    public func openURL<T: Encodable>(_ url: URL, options: T? = nil) {
         guard let jsonProperties = try? JSON(with: options) else { return }
         guard let dict = jsonProperties.dictionaryValue else { return }
         openURL(url, options: dict)
@@ -395,7 +482,7 @@ extension Analytics {
      Call openURL as needed or when instructed to by either UIApplicationDelegate or UISceneDelegate.
      This is necessary to track URL referrers across events.  This method will also iterate
      any plugins that are watching for openURL events.
-
+    
      Example:
      ```
      func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey : Any] = [:]) -> Bool {
@@ -450,18 +537,18 @@ extension Analytics {
     internal var isDead: Bool {
         return configuration.values.writeKey == Self.deadInstance
     }
-    
+
     /// Manage active writekeys.  It's wrapped in @atomic
     internal static func isActiveWriteKey(_ writeKey: String) -> Bool {
         Self.activeWriteKeys.contains(writeKey)
     }
-    
+
     internal static func addActiveWriteKey(_ writeKey: String) {
         Self._activeWriteKeys.mutate { keys in
             keys.append(writeKey)
         }
     }
-    
+
     internal static func removeActiveWriteKey(_ writeKey: String) {
         Self._activeWriteKeys.mutate { keys in
             keys.removeAll { key in

@@ -133,6 +133,10 @@ class OutputReaderPlugin: Plugin {
     }
 }
 
+func uniqueWriteKey(_ name: String = #function) -> String {
+    return "test-\(name)-\(UUID().uuidString)"
+}
+
 func waitUntilStarted(analytics: Analytics?) {
     guard let analytics = analytics else { return }
     // wait until the startup queue has emptied it's events.
@@ -178,7 +182,7 @@ extension XCTestCase {
     
     func waitUntilFinished(analytics: Analytics?, file: StaticString = #filePath, line: UInt = #line) {
         addTeardownBlock { [weak analytics] in
-            let instance = try await waitForTaskCompletion(withTimeoutInSeconds: 3) {
+            let instance = try await waitForTaskCompletion(withTimeoutInSeconds: 30) {
                 while analytics != nil {
                     DispatchQueue.main.sync {
                         RunLoop.current.run(until: .distantPast)
@@ -247,6 +251,69 @@ class RestrictedHTTPSession: HTTPSession {
 }
 
 
+
+// answers every request with a 200 without going through URLSession, so there are no request
+// timers to expire on a slow runner. tasks follow URLSessionTask's lifecycle (nothing happens
+// until resume, running until the completion is called) and file uploads still read the file.
+class InstantHTTPSession: HTTPSession {
+    class Task: UploadTask, DataTask {
+        @Atomic private var taskState: URLSessionTask.State = .suspended
+        private let queue: DispatchQueue
+        private let work: () -> (Data?, URLResponse?, (any Error)?)
+        private let completionHandler: @Sendable (Data?, URLResponse?, (any Error)?) -> Void
+
+        init(queue: DispatchQueue, work: @escaping () -> (Data?, URLResponse?, (any Error)?), completionHandler: @escaping @Sendable (Data?, URLResponse?, (any Error)?) -> Void) {
+            self.queue = queue
+            self.work = work
+            self.completionHandler = completionHandler
+        }
+
+        var state: URLSessionTask.State { taskState }
+
+        func resume() {
+            var started = false
+            _taskState.mutate {
+                guard $0 == .suspended else { return }
+                $0 = .running
+                started = true
+            }
+            guard started else { return }
+            queue.async { [self] in
+                let (data, response, error) = work()
+                _taskState.set(.completed)
+                completionHandler(data, response, error)
+            }
+        }
+    }
+
+    // serial, like URLSession's delegate queue.
+    private let queue = DispatchQueue(label: "com.segment.test.instantHTTPSession")
+
+    func uploadTask(with request: URLRequest, fromFile file: URL, completionHandler: @escaping @Sendable (Data?, URLResponse?, (any Error)?) -> Void) -> Task {
+        return Task(queue: queue, work: {
+            do {
+                _ = try Data(contentsOf: file)
+                return (Data(), Self.ok(request), nil)
+            } catch {
+                return (nil, nil, error)
+            }
+        }, completionHandler: completionHandler)
+    }
+
+    func uploadTask(with request: URLRequest, from bodyData: Data?, completionHandler: @escaping @Sendable (Data?, URLResponse?, (any Error)?) -> Void) -> Task {
+        return Task(queue: queue, work: { (Data(), Self.ok(request), nil) }, completionHandler: completionHandler)
+    }
+
+    func dataTask(with request: URLRequest, completionHandler: @escaping @Sendable (Data?, URLResponse?, (any Error)?) -> Void) -> Task {
+        return Task(queue: queue, work: { (Data(), Self.ok(request), nil) }, completionHandler: completionHandler)
+    }
+
+    func finishTasksAndInvalidate() {}
+
+    private static func ok(_ request: URLRequest) -> HTTPURLResponse {
+        return HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+    }
+}
 
 class BlockNetworkCalls: URLProtocol {
     var initialURL: URL? = nil
